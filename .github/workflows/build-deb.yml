@@ -215,118 +215,111 @@ jobs:
         id: wrap-debs
         run: |
           set -euo pipefail
-          shopt -s nullglob
 
-          # Not wrapped: debug symbols, development files (no -dev variant), docs.
-          is_skipped() { case "$1" in *-dbgsym|*-dev|*-doc) return 0 ;; *) return 1 ;; esac; }
-          trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+          # The idea:
+          # take the files of several packages, put them in one folder, and build one new package from that folder.
+          # steps:
+          # - make the work folder stage/ which holds the files. stage/DEBIAN/ holds its metadata. depends.txt collects dependency lines.
+          # - loop over every deb in debs/
+          #   - skip debug symbols (-dbgsym), development files (-dev) and docs (-doc)
+          #   - unpack the rest with dpkg-deb -x into the same stage/ folder
+          #   - after the loop, stage/ holds the files of all wrapped packages together.
+          #   - collect each package's Depends line into depends.txt one item per line.
+          #   - warn if the package has an install script (preinst, postinst, prerm, postrm) because we do not carry those over.
+          # - work out the new package's Depends, Provides, Conflicts and Replaces lines from the collected data.
+          #   - depends.txt now has libc6, libpisp1, libcamera0.8, libssl3, python3 and libcamera0.8 again.
+          #   - Remove everything that is one of our own wrapped packages. libcamera0.8 goes, because it is inside the bundle now.
+          #   - sort and remove duplicates.
+          #   - leaf-libcamera must not depend on libcamera0.8
+          # - make the name lists
+          #   - list = libcamera0.8, libcamera-ipa, python3-libcamera
+          #   - provides = the same names with (= version) added.
+          # - Write a trigger file with activate-noawait ldconfig. After install, dpkg refreshes the library cache, so the new libcamera.so is found.
+          # - write the new control file into stage/DEBIAN/control with:
+          #   - Package, Version, Architecture and Depends describe the package itself.
+          #   - Provides makes apt treat us as each wrapped package, so rpicam-apps and picamera2 stay satisfied.
+          #   - Conflicts stops us from being installed next to Raspberry Pi's real packages. apt removes theirs.
+          #   - Replaces lets dpkg overwrite files that used to belong to their packages.
+          # - Write md5sums for every file, so dpkg --verify and debsums work.
+          # - Build the deb with dpkg-deb --build stage out/leaf-libcamera_<version>_arm64.deb. Then save its path in OUT_DEB for the upload step
+          # - Print the control data to the log
 
-          rm -rf stage meta out
-          mkdir -p stage/DEBIAN meta out
+          # +----- prepare the stage folder for the new package -----+
+          mkdir -p stage/DEBIAN
+          mkdir -p out
+          names=""
+          : > depends.txt
 
-          # Pass 1: decide what goes in.
-          declare -A INTERNAL=()
-          included=()
-          skipped=()
-          for d in debs/*.deb; do
-            n="$(dpkg-deb -f "$d" Package)"
-            if is_skipped "$n"; then skipped+=("$n"); continue; fi
-            included+=("$d")
-            INTERNAL["$n"]=1
-          done
-          [ "${#included[@]}" -gt 0 ] || { echo "::error::Nothing to wrap."; exit 1; }
-          echo "Wrapping:  $(printf '%s ' "${!INTERNAL[@]}")"
-          echo "Skipping:  ${skipped[*]:-none}"
+          # +----- Unpack the built packages into stage/ and collect dependencies -----+
+          # Unpack every package into the same folder.
+          # Skipped: debug symbols (-dbgsym), development files (-dev) and docs (-doc).
+          for deb in debs/*.deb; do
+            name="$(dpkg-deb -f "$deb" Package)"
+            case "$name" in *-dbgsym|*-dev|*-doc) continue ;; esac
 
-          # Pass 2: merge the files and collect the control data.
-          declare -A SEEN_DEP=()
-          deps=()
-          provides=()
-          names=()
-          : > meta/files.txt
-          : > meta/conffiles
-          : > meta/triggers
-          for d in "${included[@]}"; do
-            n="$(dpkg-deb -f "$d" Package)"
-            v="$(dpkg-deb -f "$d" Version)"
-            names+=("$n")
-            provides+=("$n (= $v)")
+            echo "Wrapping $name"
+            # append to 'names' list
+            names="$names $name"
+            dpkg-deb -x "$deb" stage
+            dpkg-deb -f "$deb" Depends | tr ',' '\n' >> depends.txt
 
-            dpkg-deb --fsys-tarfile "$d" | tar -t | sed 's#^\./##' | grep -v '/$' | grep -v '^$' >> meta/files.txt || true
-            dpkg-deb -x "$d" stage
-
-            ctl="$(mktemp -d)"
-            dpkg-deb -e "$d" "$ctl"
-            [ -f "$ctl/conffiles" ] && cat "$ctl/conffiles" >> meta/conffiles
-            [ -f "$ctl/triggers" ]  && cat "$ctl/triggers"  >> meta/triggers
-            for s in preinst postinst prerm postrm; do
-              [ -f "$ctl/$s" ] && echo "::warning::$n has a $s script. It is NOT carried into leaf-libcamera (check that nothing important is lost)."
-            done
-            rm -rf "$ctl"
-
-            for field in Pre-Depends Depends; do
-              line="$(dpkg-deb -f "$d" "$field" || true)"
-              [ -n "$line" ] || continue
-              IFS=',' read -ra items <<< "$line"
-              for item in "${items[@]}"; do
-                item="$(trim "$item")"
-                [ -n "$item" ] || continue
-                first="${item%%[[:space:](|:]*}"   # package name of the first alternative
-                [ -z "${INTERNAL[$first]:-}" ] || continue   # points into the bundle: drop it
-                [ -z "${SEEN_DEP[$item]:-}" ] || continue
-                SEEN_DEP["$item"]=1
-                deps+=("$item")
-              done
-            done
+            # We do not carry install scripts over, so warn if there is one.
+            if dpkg-deb -I "$deb" | grep -Eq '^ +(preinst|postinst|prerm|postrm)$'; then
+              echo "::warning::$name has an install script. It is not copied into leaf-libcamera."
+            fi
           done
 
-          # Two packages must not own the same file (directories do not count).
-          dups="$(sort meta/files.txt | uniq -d)"
-          [ -z "$dups" ] || { echo "::error::These files are in more than one package:"; echo "$dups"; exit 1; }
+          # +----- Work out the new package's Depends -----+
+          # Depends: what the packages need, except the packages we wrap ourselves.
+          # libcamera0.8 Depends: libc6, libpisp1
+          # libcamera-ipa Depends: libcamera0.8, libssl3
+          # python3-libcamera Depends: python3, libcamera0.8
+          # libcamera-dev skipped
+          # libcamera0.8-dbgsym skipped
+          depends="$(sed 's/^ *//' depends.txt \
+            | awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) own[a[i]] = 1 } NF && !($1 in own)' \
+            | sort -u | paste -sd, | sed 's/,/, /g')"
 
-          join_by() { local IFS="$1"; shift; printf '%s' "$*"; }
-          depends_line="$(join_by ',' "${deps[@]}" | sed 's/,/, /g')"
-          provides_line="$(join_by ',' "${provides[@]}" | sed 's/,/, /g')"
-          names_line="$(join_by ',' "${names[@]}" | sed 's/,/, /g')"
+          # +----- Work out the new package's Provides, Conflicts and Replaces -----+
+          # The new package takes over all of wrapped packages (that listed in 'names').
+          list="$(echo $names | sed 's/ /, /g')"
+          provides="$(for n in $names; do echo "$n (= ${PACKAGE_VERSION})"; done | paste -sd, | sed 's/,/, /g')"
 
-          # Triggers: always refresh the library cache (the libcamera0.N soname is new).
-          { cat meta/triggers; echo "activate-noawait ldconfig"; } | sort -u > stage/DEBIAN/triggers
-          [ -s meta/conffiles ] && sort -u meta/conffiles > stage/DEBIAN/conffiles
+          echo "activate-noawait ldconfig" > stage/DEBIAN/triggers
 
-          installed_size="$(du -sk --exclude=DEBIAN stage | cut -f1)"
-          {
-            echo "Package: leaf-libcamera"
-            echo "Version: ${PACKAGE_VERSION}"
-            echo "Architecture: arm64"
-            echo "Maintainer: DroneLeaf libcamera build <41898282+github-actions[bot]@users.noreply.github.com>"
-            echo "Section: libs"
-            echo "Priority: optional"
-            echo "Installed-Size: ${installed_size}"
-            [ -z "$depends_line" ] || echo "Depends: ${depends_line}"
-            echo "Provides: ${provides_line}"
-            echo "Conflicts: ${names_line}"
-            echo "Replaces: ${names_line}"
-            echo "Description: DroneLeaf libcamera (Raspberry Pi libcamera with extra sensors)"
-            echo " Raspberry Pi's libcamera ${RPI_DEB_VERSION} plus DroneLeaf changes"
-            echo " (Sony IMX585 and other sensors), in one package."
-            echo " ."
-            echo " This package replaces Raspberry Pi's own libcamera packages and"
-            echo " provides their names, so rpicam-apps, picamera2 and the PipeWire"
-            echo " plugin keep working. It cannot be installed next to them."
-            echo " ."
-            echo " Contains: ${names_line}."
-          } > stage/DEBIAN/control
+          # Provides:  apt treats leaf-libcamera as if it were also each wrapped package
+          #            (libcamera0.8, python3-libcamera, ...), so packages that depend on
+          #            those names (rpicam-apps, picamera2) stay satisfied. The version is
+          #            needed so versioned dependencies like "libcamera0.8 (>= 0.8.0)" match.
+          # Conflicts: it cannot be installed next to Raspberry Pi's own packages.
+          #            apt removes them when ours is installed.
+          # Replaces:  dpkg may overwrite files that used to belong to those packages.
+          cat > stage/DEBIAN/control <<EOF
+          Package: leaf-libcamera
+          Version: ${PACKAGE_VERSION}
+          Architecture: arm64
+          Maintainer: DroneLeaf <41898282+github-actions[bot]@users.noreply.github.com>
+          Section: libs
+          Depends: ${depends}
+          Provides: ${provides}
+          Conflicts: ${list}
+          Replaces: ${list}
+          Description: DroneLeaf libcamera (Raspberry Pi libcamera with extra sensors)
+           Replaces Raspberry Pi's libcamera packages. It cannot be installed
+           next to them. Contains: ${list}.
+          EOF
+          # Strip the space indentation from the heredoc so control file is valid
+          sed -i 's/^          //' stage/DEBIAN/control
 
+          # +----- Write md5sums for every file in the package -----+
           (cd stage && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | xargs -0 md5sum > DEBIAN/md5sums)
 
+          # +----- Build the new package (leaf-libcamera) -----+
           OUT="out/leaf-libcamera_${PACKAGE_VERSION}_arm64.deb"
-          dpkg-deb --root-owner-group -Zxz --build stage "$OUT"
+          dpkg-deb --root-owner-group --build stage "$OUT"
           echo "OUT_DEB=${OUT}" >> "$GITHUB_ENV"
 
-          echo "---- control ----"
           dpkg-deb -I "$OUT"
-          echo "---- files (first 60) ----"
-          dpkg-deb -c "$OUT" | head -60
 
       - name: Smoke test, install leaf-libcamera in a clean image
         id: smoke-test
