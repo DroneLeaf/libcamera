@@ -56,6 +56,7 @@ jobs:
           fetch-tags: true
 
       - name: Read leaf/rpi-base.env and check the base tag
+        id: read-rpi-base-env
         run: |
           set -euo pipefail
 
@@ -92,6 +93,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull the build image and check its version label
+        id: pull-build-image
         run: |
           set -euo pipefail
           
@@ -115,6 +117,7 @@ jobs:
           fi
 
       - name: Prepare the build payload
+        id: prepare-payload
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -154,6 +157,7 @@ jobs:
           cat payload/build-info.env
 
       - name: Build the libcamera packages in the build image
+        id: build-debs
         run: |
           set -euo pipefail
 
@@ -175,6 +179,7 @@ jobs:
           ls -l debs/
 
       - name: Check the built packages
+        id: check-debs
         run: |
           set -euo pipefail
 
@@ -207,6 +212,7 @@ jobs:
           [ "$have_library" = true ] || { echo "::error::No libcamera0.N library package was built."; exit 1; }
 
       - name: Wrap the packages into one leaf-libcamera package
+        id: wrap-debs
         run: |
           set -euo pipefail
           shopt -s nullglob
