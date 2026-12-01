@@ -1,0 +1,363 @@
+# Builds DroneLeaf's patched libcamera (Raspberry Pi libcamera + our changes) as
+# arm64 .deb packages for Raspberry Pi OS trixie, wraps them into ONE package
+# called "leaf-libcamera", and attaches that package to the GitHub release.
+#
+# Nothing is published to an apt repository yet (planned for a later step).
+#
+# How the build works (same logic as the HEAR_CLI program
+# libcamera_compile_at_server, see leaf/README.md):
+#   1. The build image ghcr.io/droneleaf/droneleaf-sitl:libcamera-trixie
+#      (Dockerfile.libcamera-build in leaf-fc-sitl-docker) downloads Raspberry
+#      Pi's own source package for RPI_DEB_VERSION and checks its SHA-256 sums.
+#   2. It applies `git diff BASE_TAG` of this repository (minus leaf/) on top.
+#   3. It runs dpkg-buildpackage -B and returns a tar of the .deb files.
+# Then this workflow merges those .deb files into leaf-libcamera.
+#
+# Notes:
+#   - Create the release as PUBLISHED, not as a draft. A draft has no tag yet,
+#     so the checkout and the upload would have nothing to work on.
+#   - The build image is a private GHCR package. For the pull to work, the
+#     package droneleaf-sitl must allow this repository (Package settings,
+#     "Manage Actions access", Read), or be public.
+
+name: Build leaf-libcamera deb
+run-name: Build leaf-libcamera for ${{ github.event.release.tag_name }}
+
+on:
+  release:
+    types: [created]
+
+env:
+  BUILD_IMAGE: ghcr.io/droneleaf/droneleaf-sitl:libcamera-trixie
+  RUN_TESTS: "true" # set to "false" to skip libcamera's tests.
+
+
+
+permissions:
+  contents: write   # attach the package to the release
+  packages: read    # pull the build image from GHCR
+
+concurrency:
+  group: build-leaf-libcamera-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+
+
+jobs:
+  build:
+    name: Build and attach leaf-libcamera (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the diff needs BASE_TAG and its history
+          fetch-tags: true
+
+      - name: Read leaf/rpi-base.env and check the base tag
+        run: |
+          set -euo pipefail
+
+          . leaf/rpi-base.env
+
+          for v in BASE_TAG RPI_DEB_VERSION RPI_ORIG_SHA256 RPI_DEBIAN_SHA256 LEAF_REVISION; do
+            [ -n "${!v:-}" ] || { echo "::error::$v is empty in leaf/rpi-base.env"; exit 1; }
+          done
+
+          git rev-parse --verify --quiet "${BASE_TAG}^{commit}" >/dev/null \
+            || { echo "::error::BASE_TAG ${BASE_TAG} is not in this repository (fetch-tags problem or wrong tag)"; exit 1; }
+
+          git merge-base --is-ancestor "${BASE_TAG}" HEAD \
+            || { echo "::error::${BASE_TAG} is not an ancestor of this release commit. Rebase the branch on it."; exit 1; }
+
+          PACKAGE_VERSION="${RPI_DEB_VERSION}+leaf${LEAF_REVISION}"
+
+          {
+            echo "BASE_TAG=${BASE_TAG}"
+            echo "RPI_DEB_VERSION=${RPI_DEB_VERSION}"
+            echo "PACKAGE_VERSION=${PACKAGE_VERSION}"
+          } >> "$GITHUB_ENV"
+
+
+          echo "Base tag:           ${BASE_TAG}"
+          echo "Raspberry Pi deb:   ${RPI_DEB_VERSION}"
+          echo "Our version:        ${PACKAGE_VERSION}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the build image and check its version label
+        run: |
+          set -euo pipefail
+          
+          # validate that the build image matches the expected Raspberry Pi Debian package version:
+          # ---------------------------------------------------------------------------------------
+          # Read the label that baked into the image when it was built and compare against RPI_DEB_VERSION
+          # which is sourced from leaf/rpi-base.env and if they don't match it fails and asks to update
+          # RPI_DEB_VERSION and RPI_DEBIAN_SHA256 in leaf-fc-sitl-docker/Dockerfile.libcamera-build and republish the image again
+          # This prevents building against a stale or mismatched build environment.
+          # The Docker image contains the Raspberry Pi cross-compilation toolchain and dependencies for a specific libcamera Debian version
+          # and if someone updates RPI_DEB_VERSION in rpi-base.env but forgets to rebuild/publish the Docker image
+          # this check catches the mismatch and prevent broken build.
+
+          docker pull "${BUILD_IMAGE}"
+          IMAGE_RPI_VERSION="$(docker image inspect -f '{{ index .Config.Labels "org.droneleaf.libcamera.rpi-deb-version" }}' "${BUILD_IMAGE}")"
+          
+          if [ "${IMAGE_RPI_VERSION}" != "${RPI_DEB_VERSION}" ]; then
+            echo "::error::The build image is for ${IMAGE_RPI_VERSION}, but leaf/rpi-base.env says ${RPI_DEB_VERSION}."
+            echo "::error::Update RPI_DEB_VERSION and RPI_DEBIAN_SHA256 in leaf-fc-sitl-docker/Dockerfile.libcamera-build and publish the image again."
+            exit 1
+          fi
+
+      - name: Prepare the build payload
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+
+          # +----- Prepare the payload for the build image -----+
+          mkdir -p payload
+          cp -a leaf payload/leaf
+          chmod +x payload/leaf/build-debs.sh
+
+          # +----- Check that there are changes to build, and create a patch of them -----+
+          # Our changes on top of Raspberry Pi's release (leaf/ is not part of the patch) so we'll exclude it.
+          git diff --binary "${BASE_TAG}" HEAD -- . ':(exclude)leaf' > payload/leaf-changes.patch
+          [ -s payload/leaf-changes.patch ] \
+            || { echo "::error::No changes between ${BASE_TAG} and this release commit. Nothing to build."; exit 1; }
+          git diff --stat "${BASE_TAG}" HEAD -- . ':(exclude)leaf'
+
+
+          # +----- Create the build-info.env file for the build image -----+
+          # The build image needs to know the source commit, the release tag, and the SHA-256 of the patch to verify that it is the same as what we built.
+          # It also needs to know the number of jobs to run and whether to run the tests.
+          # The build image will use this information to build the .deb packages and verify that they match the expected version.
+          SOURCE_COMMIT="$(git rev-parse --short HEAD)"
+          PATCH_SHA256="$(sha256sum payload/leaf-changes.patch | cut -d' ' -f1)"
+          SOURCE_BRANCH="${RELEASE_TAG//\'/}" # Remove single quotes from the release tag to avoid breaking the shell syntax.
+
+          {
+            echo "SOURCE_BRANCH='${SOURCE_BRANCH}'"
+            echo "SOURCE_COMMIT='${SOURCE_COMMIT}'"
+            echo "SOURCE_DIRTY='false'"
+            echo "PATCH_SHA256='${PATCH_SHA256}'"
+            echo "CHANGELOG_NAME='github-actions[bot]'"
+            echo "CHANGELOG_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'"
+            echo "JOBS='$(nproc)'"
+            echo "RUN_TESTS='${RUN_TESTS}'"
+          } > payload/build-info.env
+          cat payload/build-info.env
+
+      - name: Build the libcamera packages in the build image
+        run: |
+          set -euo pipefail
+
+          # +----- Build the .deb packages -----+
+          # Pipe the payload tar to the build container; it outputs a tar of built .deb packages.
+          # stdin:  payload tar (source + patch + build-info.env), thus -i is required in docker run
+          # stdout: tar archive of built .deb packages
+          # stderr: build log
+          tar -c . -C payload/ | docker run --rm -i "${BUILD_IMAGE}" > libcamera-build-output.tar
+          
+          # +----- Check the build output -----+
+          # confirm that the generated tar file exists and is not empty
+          [ -s libcamera-build-output.tar ] \
+            || { echo "::error::The build returned no packages."; exit 1; }
+          
+          # +----- Extract the built packages into debs/ and list them -----+
+          mkdir -p debs
+          tar -xf libcamera-build-output.tar -C debs
+          ls -l debs/
+
+      - name: Check the built packages
+        run: |
+          set -euo pipefail
+
+          # Enable nullglob so that 'debs/*.deb' expands to an empty array
+          # when no .deb files exist, instead of the literal string "debs/*.deb".
+          # This ensures the subsequent check '[ "${#debs[@]}" -gt 0 ]' works correctly.
+          shopt -s nullglob
+
+          # +----- Verify that the built packages are correct -----+
+          debs=(debs/*.deb)
+          [ "${#debs[@]}" -gt 0 ] || { echo "::error::No .deb files in the build output."; exit 1; }
+          
+          # +----- Check that each package has the expected version and architecture -----+
+          have_library=false
+          for d in "${debs[@]}"; do
+            name="$(dpkg-deb -f "$d" Package)"
+            version="$(dpkg-deb -f "$d" Version)"
+            arch="$(dpkg-deb -f "$d" Architecture)"
+            
+            printf '%-40s %-36s %s\n' "$name" "$version" "$arch"
+            
+            [ "$version" = "${PACKAGE_VERSION}" ] \
+              || { echo "::error::$name is version $version, expected ${PACKAGE_VERSION}"; exit 1; }
+            
+            [ "$arch" = "arm64" ] \
+              || { echo "::error::$name is architecture $arch, expected arm64"; exit 1; }
+
+            case "$name" in libcamera0.*) have_library=true ;; esac
+          done
+          [ "$have_library" = true ] || { echo "::error::No libcamera0.N library package was built."; exit 1; }
+
+      - name: Wrap the packages into one leaf-libcamera package
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # Not wrapped: debug symbols, development files (no -dev variant), docs.
+          is_skipped() { case "$1" in *-dbgsym|*-dev|*-doc) return 0 ;; *) return 1 ;; esac; }
+          trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+          rm -rf stage meta out
+          mkdir -p stage/DEBIAN meta out
+
+          # Pass 1: decide what goes in.
+          declare -A INTERNAL=()
+          included=()
+          skipped=()
+          for d in debs/*.deb; do
+            n="$(dpkg-deb -f "$d" Package)"
+            if is_skipped "$n"; then skipped+=("$n"); continue; fi
+            included+=("$d")
+            INTERNAL["$n"]=1
+          done
+          [ "${#included[@]}" -gt 0 ] || { echo "::error::Nothing to wrap."; exit 1; }
+          echo "Wrapping:  $(printf '%s ' "${!INTERNAL[@]}")"
+          echo "Skipping:  ${skipped[*]:-none}"
+
+          # Pass 2: merge the files and collect the control data.
+          declare -A SEEN_DEP=()
+          deps=()
+          provides=()
+          names=()
+          : > meta/files.txt
+          : > meta/conffiles
+          : > meta/triggers
+          for d in "${included[@]}"; do
+            n="$(dpkg-deb -f "$d" Package)"
+            v="$(dpkg-deb -f "$d" Version)"
+            names+=("$n")
+            provides+=("$n (= $v)")
+
+            dpkg-deb --fsys-tarfile "$d" | tar -t | sed 's#^\./##' | grep -v '/$' | grep -v '^$' >> meta/files.txt || true
+            dpkg-deb -x "$d" stage
+
+            ctl="$(mktemp -d)"
+            dpkg-deb -e "$d" "$ctl"
+            [ -f "$ctl/conffiles" ] && cat "$ctl/conffiles" >> meta/conffiles
+            [ -f "$ctl/triggers" ]  && cat "$ctl/triggers"  >> meta/triggers
+            for s in preinst postinst prerm postrm; do
+              [ -f "$ctl/$s" ] && echo "::warning::$n has a $s script. It is NOT carried into leaf-libcamera (check that nothing important is lost)."
+            done
+            rm -rf "$ctl"
+
+            for field in Pre-Depends Depends; do
+              line="$(dpkg-deb -f "$d" "$field" || true)"
+              [ -n "$line" ] || continue
+              IFS=',' read -ra items <<< "$line"
+              for item in "${items[@]}"; do
+                item="$(trim "$item")"
+                [ -n "$item" ] || continue
+                first="${item%%[[:space:](|:]*}"   # package name of the first alternative
+                [ -z "${INTERNAL[$first]:-}" ] || continue   # points into the bundle: drop it
+                [ -z "${SEEN_DEP[$item]:-}" ] || continue
+                SEEN_DEP["$item"]=1
+                deps+=("$item")
+              done
+            done
+          done
+
+          # Two packages must not own the same file (directories do not count).
+          dups="$(sort meta/files.txt | uniq -d)"
+          [ -z "$dups" ] || { echo "::error::These files are in more than one package:"; echo "$dups"; exit 1; }
+
+          join_by() { local IFS="$1"; shift; printf '%s' "$*"; }
+          depends_line="$(join_by ',' "${deps[@]}" | sed 's/,/, /g')"
+          provides_line="$(join_by ',' "${provides[@]}" | sed 's/,/, /g')"
+          names_line="$(join_by ',' "${names[@]}" | sed 's/,/, /g')"
+
+          # Triggers: always refresh the library cache (the libcamera0.N soname is new).
+          { cat meta/triggers; echo "activate-noawait ldconfig"; } | sort -u > stage/DEBIAN/triggers
+          [ -s meta/conffiles ] && sort -u meta/conffiles > stage/DEBIAN/conffiles
+
+          installed_size="$(du -sk --exclude=DEBIAN stage | cut -f1)"
+          {
+            echo "Package: leaf-libcamera"
+            echo "Version: ${PACKAGE_VERSION}"
+            echo "Architecture: arm64"
+            echo "Maintainer: DroneLeaf libcamera build <41898282+github-actions[bot]@users.noreply.github.com>"
+            echo "Section: libs"
+            echo "Priority: optional"
+            echo "Installed-Size: ${installed_size}"
+            [ -z "$depends_line" ] || echo "Depends: ${depends_line}"
+            echo "Provides: ${provides_line}"
+            echo "Conflicts: ${names_line}"
+            echo "Replaces: ${names_line}"
+            echo "Description: DroneLeaf libcamera (Raspberry Pi libcamera with extra sensors)"
+            echo " Raspberry Pi's libcamera ${RPI_DEB_VERSION} plus DroneLeaf changes"
+            echo " (Sony IMX585 and other sensors), in one package."
+            echo " ."
+            echo " This package replaces Raspberry Pi's own libcamera packages and"
+            echo " provides their names, so rpicam-apps, picamera2 and the PipeWire"
+            echo " plugin keep working. It cannot be installed next to them."
+            echo " ."
+            echo " Contains: ${names_line}."
+          } > stage/DEBIAN/control
+
+          (cd stage && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | xargs -0 md5sum > DEBIAN/md5sums)
+
+          OUT="out/leaf-libcamera_${PACKAGE_VERSION}_arm64.deb"
+          dpkg-deb --root-owner-group -Zxz --build stage "$OUT"
+          echo "OUT_DEB=${OUT}" >> "$GITHUB_ENV"
+
+          echo "---- control ----"
+          dpkg-deb -I "$OUT"
+          echo "---- files (first 60) ----"
+          dpkg-deb -c "$OUT" | head -60
+
+      - name: Smoke test, install leaf-libcamera in a clean image
+        id: smoke-test
+        run: |
+          set -euo pipefail
+          
+          # The build image has the Raspberry Pi archive configured, so apt can
+          # resolve libpisp and the other Raspberry Pi dependencies.
+          docker run --rm --entrypoint bash -v "${PWD}/out:/out:ro" "${BUILD_IMAGE}" -c '
+            set -euo pipefail
+            apt-get update
+            apt-get install -y --no-install-recommends /out/leaf-libcamera_*.deb
+            dpkg -s leaf-libcamera | grep -E "^(Package|Version|Status):"
+            ldconfig -p | grep -E "libcamera(-base)?\.so" || { echo "libcamera is not in the library cache"; exit 1; }
+            ls /usr/lib/*/libcamera/ipa 2>/dev/null | head -20 || true
+          '
+
+      - name: Attach leaf-libcamera to the release
+        id: attach-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          
+          # +----- Upload the .deb package to the release via GitHub CLI -----+
+          gh release upload "${RELEASE_TAG}" "${OUT_DEB}" --clobber --repo "${GITHUB_REPOSITORY}"
+          
+          # +----- Add a summary -----+
+          {
+            echo "### leaf-libcamera ${PACKAGE_VERSION}"
+            echo ""
+            echo "Attached to release \`${RELEASE_TAG}\`: \`$(basename "${OUT_DEB}")\`"
+            echo ""
+            echo "Install on a Raspberry Pi OS trixie arm64 drone:"
+            echo ""
+            echo '```bash'
+            echo "sudo apt-get install ./$(basename "${OUT_DEB}")"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
