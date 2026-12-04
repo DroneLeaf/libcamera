@@ -1,8 +1,7 @@
 # Builds DroneLeaf's patched libcamera (Raspberry Pi libcamera + our changes) as
 # arm64 .deb packages for Raspberry Pi OS trixie, wraps them into ONE package
-# called "leaf-libcamera", and attaches that package to the GitHub release.
-#
-# Nothing is published to an apt repository yet (planned for a later step).
+# called "leaf-libcamera", attaches it to the GitHub release, and publishes it
+# to DroneLeaf's private apt-trixie repository.
 #
 # How the build works (same logic as the HEAR_CLI program
 # libcamera_compile_at_server, see leaf/README.md):
@@ -48,6 +47,8 @@ jobs:
     name: Build and attach leaf-libcamera (arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
+    outputs:
+      package_version: ${{ steps.read-rpi-base-env.outputs.package_version }}
     steps:
       - name: Check out the release tag
         uses: actions/checkout@v4
@@ -79,6 +80,7 @@ jobs:
             echo "RPI_DEB_VERSION=${RPI_DEB_VERSION}"
             echo "PACKAGE_VERSION=${PACKAGE_VERSION}"
           } >> "$GITHUB_ENV"
+          echo "package_version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
 
 
           echo "Base tag:           ${BASE_TAG}"
@@ -360,3 +362,63 @@ jobs:
             echo "sudo apt-get install ./$(basename "${OUT_DEB}")"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload package for deploy job
+        uses: actions/upload-artifact@v4
+        with:
+          name: leaf-libcamera-deb
+          path: out/leaf-libcamera_*.deb
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  deploy:
+    name: Publish leaf-libcamera to apt-trixie
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: leaf-libcamera-deb
+          path: ${{ runner.temp }}/leaf-libcamera
+
+      - name: Publish leaf-libcamera to apt-trixie
+        env:
+          REGISTRY_USERNAME: ${{ secrets.registry_username }}
+          REGISTRY_PASSWORD: ${{ secrets.registry_password }}
+          EXPECTED_PACKAGE_VERSION: ${{ needs.build.outputs.package_version }} # which is actually from leaf/rpi-base.env
+        run: |
+          set -euo pipefail
+
+          # +----- validate inputs and find the package -----+
+          shopt -s nullglob
+          debs=("${RUNNER_TEMP}/leaf-libcamera/"*.deb)
+          [ "${#debs[@]}" -eq 1 ] || { echo "::error::Expected one only package artifact, found ${#debs[@]}"; exit 1; }
+          OUT_DEB="${debs[0]}"
+
+          [ -s "${OUT_DEB}" ] || { echo "::error::Package not found: ${OUT_DEB}"; exit 1; }
+          [ -n "${REGISTRY_USERNAME}" ] || { echo "::error::registry_username secret is empty or unavailable"; exit 1; }
+          [ -n "${REGISTRY_PASSWORD}" ] || { echo "::error::registry_password secret is empty or unavailable"; exit 1; }
+          [ -n "${EXPECTED_PACKAGE_VERSION}" ] || { echo "::error::Expected package version is empty"; exit 1; }
+
+          # +----- validate package metadata (control) -----+
+          package="$(dpkg-deb -f "${OUT_DEB}" Package)"
+          version="$(dpkg-deb -f "${OUT_DEB}" Version)"
+          architecture="$(dpkg-deb -f "${OUT_DEB}" Architecture)"
+          [ "${package}" = "leaf-libcamera" ] || { echo "::error::Expected leaf-libcamera, got ${package}"; exit 1; }
+          [ "${version}" = "${EXPECTED_PACKAGE_VERSION}" ] || { echo "::error::Expected version ${EXPECTED_PACKAGE_VERSION}, got ${version}"; exit 1; }
+          [ "${architecture}" = "arm64" ] || { echo "::error::Expected arm64, got ${architecture}"; exit 1; }
+
+          curl --fail-with-body --silent --show-error --connect-timeout 30 --max-time 1800 \
+            --user "${REGISTRY_USERNAME}:${REGISTRY_PASSWORD}" \
+            -H "Content-Type: multipart/form-data" \
+            --data-binary "@${OUT_DEB}" \
+            http://18.158.175.125:80/repository/apt-trixie/ \
+            -H "Host: repo.droneleaf.io"
+
+          echo "Published ${package} ${version} (${architecture}) to apt-trixie."
+          echo "- Published \`${package}\` \`${version}\` to the private \`apt-trixie\` repository." \
+            >> "$GITHUB_STEP_SUMMARY"
