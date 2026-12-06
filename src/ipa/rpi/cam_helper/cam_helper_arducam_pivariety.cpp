@@ -18,7 +18,10 @@
  * does not: the tuning file is arducam-pivariety.json (shipped as the IMX462
  * tuning, the module this was qualified with on racer-120; point
  * LIBCAMERA_RPI_TUNING_FILE at another sensor's file for another module), and
- * the delays are the usual two frames (camera_sensor_properties.cpp).
+ * the delays and hidden frames are the values the IMX462 module reports
+ * (camera_sensor_properties.cpp, hideFramesModeSwitch), written here as
+ * constants. The tuning's exposure modes go to 200x gain, the controller's
+ * maximum, as in the module's own tuning.
  */
 
 #include <algorithm>
@@ -68,8 +71,11 @@ double CamHelperArducamPivariety::gain(uint32_t gainCode) const
 
 unsigned int CamHelperArducamPivariety::hideFramesModeSwitch() const
 {
-	/* After a mode switch the first frames are under-exposed. */
-	return 2;
+	/*
+	 * After a mode switch the first frames are under-exposed: the IMX462
+	 * module reports 4 (firmware 1.4, read with Arducam's SDK).
+	 */
+	return 4;
 }
 
 unsigned int CamHelperArducamPivariety::mistrustMetadataStartup() const

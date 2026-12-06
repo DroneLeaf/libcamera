@@ -84,15 +84,17 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 		/*
 		 * Arducam Pivariety modules: one generic sub-device whatever
 		 * sensor is behind Arducam's controller. The cell size is the
-		 * IMX462's, the module this entry was qualified with.
+		 * IMX462's, the module this entry was qualified with, and the
+		 * delays are the ones that module reports (firmware 1.4, read
+		 * with Arducam's SDK on racer-123): exposure 2, gain 1, vblank 1.
 		 */
 		{ "arducam-pivariety", {
 			.unitCellSize = { 2900, 2900 },
 			.testPatternModes = {},
 			.sensorDelays = {
 				.exposureDelay = 2,
-				.gainDelay = 2,
-				.vblankDelay = 2,
+				.gainDelay = 1,
+				.vblankDelay = 1,
 				.hblankDelay = 2
 			},
 		} },
