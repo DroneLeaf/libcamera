@@ -168,7 +168,7 @@ jobs:
           # stdin:  payload tar (source + patch + build-info.env), thus -i is required in docker run
           # stdout: tar archive of built .deb packages
           # stderr: build log
-          tar -c . -C payload/ | docker run --rm -i "${BUILD_IMAGE}" > libcamera-build-output.tar
+          tar -C payload -c . | docker run --rm -i "${BUILD_IMAGE}" > libcamera-build-output.tar
           
           # +----- Check the build output -----+
           # confirm that the generated tar file exists and is not empty
