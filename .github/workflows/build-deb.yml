@@ -278,9 +278,28 @@ jobs:
           # python3-libcamera Depends: python3, libcamera0.8
           # libcamera-dev skipped
           # libcamera0.8-dbgsym skipped
+          # The wrapped packages list the same library at different minimum versions
+          # (libc6 >= 2.32, >= 2.34, >= 2.38). Keep only the highest ">=" per package;
+          # other relations (<<, =, alternatives) pass through unchanged.
+          dedupe_depends() {
+            local -A best=()
+            local dep name ver re='^([^ |]+) \(>= ([^)]+)\)$'
+            while IFS= read -r dep; do
+              if [[ $dep =~ $re ]]; then
+                name="${BASH_REMATCH[1]}"; ver="${BASH_REMATCH[2]}"
+                if [ -z "${best[$name]:-}" ] || dpkg --compare-versions "$ver" gt "${best[$name]}"; then
+                  best[$name]="$ver"
+                fi
+              else
+                echo "$dep"
+              fi
+            done
+            for name in "${!best[@]}"; do echo "$name (>= ${best[$name]})"; done
+          }
+
           depends="$(sed 's/^ *//' depends.txt \
             | awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) own[a[i]] = 1 } NF && !($1 in own)' \
-            | sort -u | paste -sd, | sed 's/,/, /g')"
+            | sort -u | dedupe_depends | sort | paste -sd, | sed 's/,/, /g')"
 
           # +----- Work out the new package's Provides, Conflicts and Replaces -----+
           # The new package takes over all of wrapped packages (that listed in 'names').
@@ -288,6 +307,9 @@ jobs:
           provides="$(for n in $names; do echo "$n (= ${PACKAGE_VERSION})"; done | paste -sd, | sed 's/,/, /g')"
 
           echo "activate-noawait ldconfig" > stage/DEBIAN/triggers
+
+          # dpkg-deb --build does not fill in Installed-Size; without it apt shows "unknown".
+          installed_size="$(du -sk --exclude=DEBIAN stage | cut -f1)"
 
           # Provides:  apt treats leaf-libcamera as if it were also each wrapped package
           #            (libcamera0.8, python3-libcamera, ...), so packages that depend on
@@ -300,6 +322,7 @@ jobs:
           Package: leaf-libcamera
           Version: ${PACKAGE_VERSION}
           Architecture: arm64
+          Installed-Size: ${installed_size}
           Maintainer: DroneLeaf <41898282+github-actions[bot]@users.noreply.github.com>
           Section: libs
           Depends: ${depends}
@@ -351,16 +374,33 @@ jobs:
           gh release upload "${RELEASE_TAG}" "${OUT_DEB}" --clobber --repo "${GITHUB_REPOSITORY}"
           
           # +----- Add a summary -----+
+          # The install steps come from the package's own Conflicts line, so they follow a soname change.
+          # Drones from older deploy tools hold these packages; a hold blocks the Conflicts, so unhold first.
+          # The pin replaces the hold: apt may never install Raspberry Pi's build of these names again,
+          # while leaf-libcamera itself still upgrades with a normal apt upgrade.
+          wrapped="$(dpkg-deb -f "${OUT_DEB}" Conflicts | tr -d ',')"
+          removals="$(for n in ${wrapped}; do printf '%s- ' "$n"; done)"
           {
             echo "### leaf-libcamera ${PACKAGE_VERSION}"
             echo ""
             echo "Attached to release \`${RELEASE_TAG}\`: \`$(basename "${OUT_DEB}")\`"
             echo ""
-            echo "Install on a Raspberry Pi OS trixie arm64 drone:"
+            echo "Install on a Raspberry Pi OS trixie arm64 drone, from \`apt-trixie\`:"
             echo ""
             echo '```bash'
-            echo "sudo apt-get install ./$(basename "${OUT_DEB}")"
+            echo "sudo apt-mark unhold ${wrapped} 2>/dev/null || true"
+            echo "sudo tee /etc/apt/preferences.d/no-rpi-libcamera >/dev/null <<'EOF'"
+            echo "Package: ${wrapped}"
+            echo 'Pin: origin "archive.raspberrypi.com"'
+            echo "Pin-Priority: -1"
+            echo "EOF"
+            echo "sudo apt-get update"
+            echo "sudo apt-get install leaf-libcamera=${PACKAGE_VERSION} ${removals}"
             echo '```'
+            echo ""
+            echo "To install the file attached to this release instead, use \`./$(basename "${OUT_DEB}")\` in place of \`leaf-libcamera=${PACKAGE_VERSION}\`."
+            echo ""
+            echo "Do not \`apt-mark hold leaf-libcamera\`: a hold would block the next leaf release."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload package for deploy job
