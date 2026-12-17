@@ -7,6 +7,7 @@
 
 #include "ipa_base.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <span>
@@ -636,9 +637,11 @@ void IpaBase::setMode(const IPACameraSensorInfo &sensorInfo)
 	 * length to compensate if possible.
 	 */
 	Duration minPixelTime = controller_.getHardwareConfig().minPixelProcessingTime;
-	Duration pixelTime = mode_.minLineLength / mode_.width;
+	/* a mode may spend several sensor line periods on one output line (CamHelper::sensorLinesPerOutputLine) */
+	const unsigned int linesPerOutputLine = std::max(1u, helper_->sensorLinesPerOutputLine(mode_));
+	Duration pixelTime = mode_.minLineLength * linesPerOutputLine / mode_.width;
 	if (minPixelTime && pixelTime < minPixelTime) {
-		Duration adjustedLineLength = minPixelTime * mode_.width;
+		Duration adjustedLineLength = minPixelTime * mode_.width / linesPerOutputLine;
 		if (adjustedLineLength <= mode_.maxLineLength) {
 			LOG(IPARPI, Info)
 				<< "Adjusting mode minimum line length from " << mode_.minLineLength

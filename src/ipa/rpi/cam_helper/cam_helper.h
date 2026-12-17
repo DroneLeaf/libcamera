@@ -67,6 +67,11 @@ namespace RPiController {
  *    standard binning process. A return value of 2 means to enable
  *    debinning for camera modes using 2x2, or larger, binning. A return
  *    value of zero means never to enable debinning.
+ * sensorLinesPerOutputLine(): how many sensor line periods (HMAX) one line
+ *    of the output image takes in this mode. 1 for almost every sensor; 2
+ *    for a mode that reads every row twice and combines the reads on the
+ *    sensor (the IMX585's Clear HDR). The ISP pixel-rate check then sees
+ *    the real output line rate instead of twice it.
  */
 
 class CamHelper
@@ -99,6 +104,7 @@ public:
 	virtual unsigned int mistrustMetadataStartup() const;
 	virtual unsigned int mistrustMetadataModeSwitch() const;
 	virtual unsigned int getMinDebinFactor() const;
+	virtual unsigned int sensorLinesPerOutputLine(const CameraMode &mode) const;
 
 protected:
 	void parseEmbeddedData(std::span<const uint8_t> buffer,

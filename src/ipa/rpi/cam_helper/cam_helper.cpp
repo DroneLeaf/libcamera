@@ -210,6 +210,12 @@ unsigned int CamHelper::getMinDebinFactor() const
 	return 2;
 }
 
+unsigned int CamHelper::sensorLinesPerOutputLine([[maybe_unused]] const CameraMode &mode) const
+{
+	/* One sensor line period per output line. */
+	return 1;
+}
+
 void CamHelper::parseEmbeddedData(std::span<const uint8_t> buffer,
 				  Metadata &metadata)
 {

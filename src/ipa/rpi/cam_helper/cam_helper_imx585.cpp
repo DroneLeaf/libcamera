@@ -26,6 +26,7 @@ public:
 	double gain(uint32_t gainCode) const override;
         unsigned int hideFramesStartup() const override;
 	unsigned int hideFramesModeSwitch() const override;
+	unsigned int sensorLinesPerOutputLine(const CameraMode &mode) const override;
 	std::pair<uint32_t, uint32_t>
 	getBlanking(Duration &exposure, Duration minFrameDuration,
 		    Duration maxFrameDuration) const override;
@@ -70,6 +71,17 @@ unsigned int CamHelperImx585::hideFramesModeSwitch() const
 {
 	/* After a mode switch, we seem to get 1 bad frame. */
 	return 1;
+}
+
+unsigned int CamHelperImx585::sensorLinesPerOutputLine(const CameraMode &mode) const
+{
+	/*
+	 * Clear HDR (the only 16-bit mode, V4L2_CID_WIDE_DYNAMIC_RANGE = 1) reads
+	 * every row at high and then low conversion gain and outputs one combined
+	 * line per two HMAX periods: the driver's VMAX counts both (4500 for 2200
+	 * output rows, HMAX 550: 30 fps). Measured on a racer, 2026-12-17.
+	 */
+	return mode.bitdepth == 16 ? 2 : 1;
 }
 
 
